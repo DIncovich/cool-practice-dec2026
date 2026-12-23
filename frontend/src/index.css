@@ -249,3 +249,10 @@
 }
 
 .toast { width: max-content; max-width: calc(100% - 24px); display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; cursor: default; }
+.mobile-back { display: none; }
+@media (max-width: 700px) {
+  .app-shell:has(.conversation-selected) .sidebar { display: none; }
+  .app-shell .conversation-selected { display: flex; }
+  .mobile-back { display: grid; flex: none; margin-right: 8px; }
+  .conversation-header .header-person { flex: 1; min-width: 0; }
+}

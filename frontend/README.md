@@ -39,3 +39,11 @@ for `/api/v1/users`, `/api/v1/auth/login`, `/api/v1/chats`, and `/api/v1/message
 are not registered in `main.go` yet. The frontend proxy is configured, but live
 registration, login, chat and message operations will work only after those
 backend routes are implemented and mounted.
+
+## Frontend routes
+
+- `/#/login` and `/#/register` open the corresponding public form.
+- `/#/chats` opens the conversations list, and `/#/chats/<id>` opens a chat directly.
+- `/#/people` opens the contacts picker. Selecting a person opens the chat by the ID returned by the API.
+
+Chat links and browser Back/Forward work without server rewrite rules because the route is in the URL fragment. Private routes require a session.
