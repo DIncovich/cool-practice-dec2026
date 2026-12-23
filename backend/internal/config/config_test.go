@@ -16,4 +16,14 @@ func TestLoad(t *testing.T) {
 	if got := config.Load().Port; got != "8080" {
 		t.Errorf("port = %q, want 8080", got)
 	}
+
+	t.Setenv("JWT_SECRET", "")
+	if got := config.Load().JWTSecret; got != "" {
+		t.Errorf("jwt secret without JWT_SECRET = %q, want empty", got)
+	}
+
+	t.Setenv("JWT_SECRET", "test-secret")
+	if got := config.Load().JWTSecret; got != "test-secret" {
+		t.Errorf("jwt secret = %q, want test-secret", got)
+	}
 }
