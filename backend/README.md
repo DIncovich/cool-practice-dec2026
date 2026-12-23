@@ -28,9 +28,10 @@ go run .
 ```
 
 Сервер слушает `:3000` — порт из vite-прокси фронтенда и `docker-compose.yml`.
-Конфиг — переменные окружения: `PORT` (по умолчанию `3000`). Go не читает `.env`
-сам: docker compose передаёт переменные контейнеру, локально их выставляет
-оболочка (`PORT=8080 go run .`).
+Конфиг — переменные окружения: `PORT` (по умолчанию `3000`) и `JWT_SECRET`
+(ключ подписи JWT, см. «JWT (#5)»). Go не читает `.env` сам: docker compose
+передаёт переменные контейнеру, локально их выставляет оболочка
+(`PORT=8080 go run .`).
 
 ```text
 main.go                   # конфиг → приложение → Listen
@@ -82,15 +83,52 @@ FK для этого недостаточно: чат может принадл�
 Удаление владельца каскадно удаляет его чаты; удаление чата — его сообщения и
 участников; удаление пользователя — его сообщения и membership.
 
+## JWT (#5)
+
+`internal/token` выпускает и проверяет JWT (HS256). В токене `id`, `username`,
+`privileges`, `password_version`, `iat` и `exp`; срок жизни — 6 часов
+(`token.ExpiresIn == 21600`). `*token.Manager` реализует `service.TokenVerifier`.
+
+Ключ подписи — переменная окружения `JWT_SECRET` (поле `JWTSecret` в конфиге):
+случайная, не короче 32 байт, один и тот же на всех экземплярах бэкенда.
+Значения по умолчанию нет — с пустым или коротким ключом `token.New` возвращает
+ошибку.
+
+```bash
+export JWT_SECRET="$(openssl rand -hex 32)"
+```
+
+Подключение:
+
+```go
+tokens, err := token.New([]byte(cfg.JWTSecret))
+if err != nil {
+	return err
+}
+authService := service.NewAuthService(tokens, users)
+
+// В login — после сверки пароля; данные пользователя взяты из БД:
+signed, err := tokens.Issue(schemas.TokenClaims{
+	ID:              user.ID,
+	Username:        user.Username,
+	Privileges:      user.Privileges,
+	PasswordVersion: user.PasswordVersion,
+})
+// В ответе: {"token": signed, "expires_in": token.ExpiresIn, "user": ...}
+```
+
+`Verify` проверяет подпись, алгоритм и обязательный `exp`; сверку
+`password_version` и прав с БД выполняет `service.AuthService`.
+
 ## Подключение авторизации (#8)
 
 `internal/middleware.RequireAuth` — middleware Fiber **v3**. Проверка сессии
 находится в `service.AuthService`, который получает две зависимости:
 
-- `service.TokenVerifier`: JWT-модуль Артура реализует
-  `Verify(context.Context, string) (schemas.TokenClaims, error)`. До возврата claims
-  он проверяет подпись, разрешённый алгоритм и обязательный `exp`. Невалидный
-  или истёкший токен возвращает ошибку. Выпуск токенов остаётся в задаче #5.
+- `service.TokenVerifier`: реализует `*token.Manager` из `internal/token`
+  (раздел «JWT (#5)»): `Verify(context.Context, string) (schemas.TokenClaims, error)`.
+  До возврата claims он проверяет подпись, разрешённый алгоритм и обязательный
+  `exp`. Невалидный или истёкший токен возвращает ошибку.
 - `service.UserRepository`: готовый `repository.NewUserRepository(pool)`
   читает актуальную запись через `GetByID`.
 
