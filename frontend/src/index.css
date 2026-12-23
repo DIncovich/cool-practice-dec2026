@@ -248,8 +248,15 @@
   .composer { width: calc(100% - 20px); margin: 0 10px 12px; }
 }
 
+/* Keep chat details and message controls usable on touch-sized screens. */
+.details-section .info-line { display: flex; justify-content: space-between; gap: 12px; margin-top: 7px; }
 .toast { width: max-content; max-width: calc(100% - 24px); display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; cursor: default; }
+.owner-hint { color: #a8adbe; font-size: 11px; line-height: 1.5; }
 .mobile-back { display: none; }
+.details-desktop-hidden { display: none; }
+@media (max-width: 1250px) {
+  .details-panel.details-mobile-open { display: block; position: fixed; inset: 0 0 0 auto; width: min(320px, 100%); z-index: 4; box-shadow: -12px 0 40px #0009; }
+}
 @media (max-width: 700px) {
   .app-shell:has(.conversation-selected) .sidebar { display: none; }
   .app-shell .conversation-selected { display: flex; }
