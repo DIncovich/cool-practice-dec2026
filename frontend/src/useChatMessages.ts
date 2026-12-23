@@ -52,6 +52,14 @@ function matches(actual: Message | undefined, expected: Message) {
   ))
 }
 
+function confirmsUpdate(actual: Message | undefined, expected: Message) {
+  if (matches(actual, expected)) return true
+  const actualEditedAt = actual?.edited_at ? Date.parse(actual.edited_at) : Number.NaN
+  const expectedEditedAt = expected.edited_at ? Date.parse(expected.edited_at) : Number.NaN
+  // Another writer (for example an admin) may have edited the same bubble after PATCH.
+  return Number.isFinite(actualEditedAt) && Number.isFinite(expectedEditedAt) && actualEditedAt > expectedEditedAt
+}
+
 export function useChatMessages({ chatId, token, userId, isAdmin, onError, onPrepend }: Options) {
   const visitRef = useRef<Visit | null>(null)
   const sessionRef = useRef<SessionWrites | null>(null)
@@ -96,7 +104,7 @@ export function useChatMessages({ chatId, token, userId, isAdmin, onError, onPre
             return
           }
         }
-        if (pending.kind === 'delete' ? actual === undefined : matches(actual, pending.message)) confirmed.set(id, actual)
+        if (pending.kind === 'delete' ? actual === undefined : confirmsUpdate(actual, pending.message)) confirmed.set(id, actual)
       }))
 
       if (!active(visit) || visit.changes.revision !== writes) return
@@ -233,7 +241,9 @@ export function useChatMessages({ chatId, token, userId, isAdmin, onError, onPre
     } catch (error) {
       visit.changes.pending.delete(id)
       const current = visitRef.current
-      if (current?.changes === visit.changes) { publish(current); onError(error) }
+      if (current?.changes === visit.changes) publish(current)
+      // Writes outlive the route, but never a replaced or expired session.
+      if (!visit.session.controller.signal.aborted && sessionRef.current === visit.session) onError(error)
       return false
     }
   }

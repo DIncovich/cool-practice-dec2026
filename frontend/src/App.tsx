@@ -76,7 +76,7 @@ function App() {
   const backgroundErrors = useRef(new Map<string, number>())
   const action = useRef<AbortController | null>(null)
   const usersRequest = useRef(0)
-  const chatsRequest = useRef(0)
+  const chatsRequest = useRef<{ token: string } | null>(null)
   const token = session?.token
   const tokenRef = useRef(token)
   const passwordUpdate = useRef<{ token: string; unauthorized?: string } | null>(null)
@@ -105,6 +105,7 @@ function App() {
   const logout = useCallback(() => {
     afterLogin.current = null
     tokenRef.current = undefined
+    chatsRequest.current = null
     passwordUpdate.current = null
     backgroundErrors.current.clear()
     localStorage.removeItem('messenger_token'); localStorage.removeItem('messenger_user')
@@ -163,18 +164,25 @@ function App() {
     preserveScroll.current = false
   }, [chatId, token])
 
-  const loadChats = useCallback(async (background = false) => {
+  const loadChats = useCallback(async (mode: 'initial' | 'poll' | 'refresh' = 'refresh') => {
     if (!token || tokenRef.current !== token) return
-    const seq = ++chatsRequest.current
+    // Initialization and polling must not supersede an active load.
+    if (mode !== 'refresh' && chatsRequest.current?.token === token) return
+    const background = mode === 'poll'
+    const pending = { token }
+    chatsRequest.current = pending
     if (!background) setChatsState(state => state === 'ready' ? state : 'loading')
+    const signal = AbortSignal.timeout(15000)
     try {
-      const result = await request<Chat[]>('/chats', token)
-      if (tokenRef.current !== token || chatsRequest.current !== seq) return
+      const result = await request<Chat[]>('/chats', token, { signal })
+      if (tokenRef.current !== token || chatsRequest.current !== pending) return
       setChats(result); setChatsState('ready')
     } catch (error) {
-      if (tokenRef.current !== token || chatsRequest.current !== seq) return
+      if (tokenRef.current !== token || chatsRequest.current !== pending) return
       setChatsState(state => state === 'ready' ? state : 'error')
-      reportError(error, background)
+      reportError(signal.aborted ? new Error('Сервер не ответил вовремя. Попробуйте ещё раз.') : error, background)
+    } finally {
+      if (chatsRequest.current === pending) chatsRequest.current = null
     }
   }, [token, reportError])
 
@@ -196,8 +204,8 @@ function App() {
   useEffect(() => {
     if (!token) return
     // oxlint-disable-next-line react/set-state-in-effect -- Start the initial network load and mark it pending.
-    void loadChats()
-    const timer = window.setInterval(() => void loadChats(true), 5000)
+    void loadChats('initial')
+    const timer = window.setInterval(() => void loadChats('poll'), 5000)
     return () => window.clearInterval(timer)
   }, [token, loadChats])
 

@@ -209,6 +209,60 @@ test('Issues #11 and #25: browser smoke against the documented API', { timeout: 
       }finally{oldDetailResponse.release();await ctx.close();}
     }
     {
+      const seen=gate(), reply=gate(); let requests=0;
+      const ctx=await fixture(browser,async(route,u)=>{
+        if(u.pathname.endsWith('/chats')){
+          ++requests;seen.release();await reply.promise;
+          return route.fulfill({json:[a]});
+        }
+        return route.fulfill({status:404,json:{error:'mock route not defined'}});
+      });
+      const p=await ctx.newPage();await p.clock.install();
+      try{
+        await p.goto(base+'#/chats');await seen.promise;
+        await wait(p.getByText('Загружаем диалоги…'));
+        await p.clock.runFor(6000);reply.release();
+        await wait(p.locator('.chat-item').filter({hasText:'Команда А'}));assert.equal(requests,1);
+        console.log('PASS: медленная загрузка списка не вытесняется фоновым опросом');
+      }finally{reply.release();await ctx.close();}
+    }
+    {
+      const seen=gate(), reply=gate();
+      const newer={...changed,edited_at:'2025-01-01T13:06:00Z',text:'Следующая правка администратора'};
+      let stored=original, fail=true;
+      const ctx=await fixture(browser,async(route,u,method)=>{
+        if(u.pathname.endsWith('/chats'))return route.fulfill({json:u.search?(u.searchParams.get('id')==='9'?a:b):[a,b]});
+        if(u.pathname.endsWith('/messages')){
+          if(method==='PATCH'){
+            if(fail){ seen.release();await reply.promise;return route.fulfill({status:500,json:{error:'Не удалось сохранить правку'}}); }
+            stored=newer;return route.fulfill({json:changed});
+          }
+          return route.fulfill({json:u.searchParams.get('chat_id')==='9'?[stored]:[]});
+        }
+        return route.fulfill({status:404,json:{error:'mock route not defined'}});
+      });
+      const p=await ctx.newPage();
+      const edit=async()=>{
+        const row=p.locator('.message-row').filter({hasText:original.text});await wait(row);
+        await row.hover();await row.getByRole('button',{name:'Изменить'}).click();
+        await p.getByRole('textbox',{name:'Текст сообщения'}).fill(changed.text);
+        await p.getByRole('button',{name:'Сохранить'}).click();
+      };
+      const open=async name=>{
+        await p.locator('.chat-item').filter({hasText:name}).click();await wait(heading(p,name));
+      };
+      try{
+        await p.goto(base+'#/chats/9');await edit();await seen.promise;await open('Команда Б');
+        reply.release();await wait(p.getByRole('alert').getByText('Не удалось сохранить правку'));
+        assert.equal(await p.locator('.message-row').count(),0);
+        await p.getByRole('button',{name:'Закрыть уведомление'}).click();
+        fail=false;await open('Команда А');await edit();await wait(p.getByText(newer.text));
+        assert.equal(await p.getByText('Ждём подтверждения…').count(),0);
+        assert.equal(await p.getByRole('alert').count(),0);
+        console.log('PASS: ошибка PATCH видна после смены чата; более свежая серверная правка подтверждается сразу');
+      }finally{reply.release();await ctx.close();}
+    }
+    {
       for (const privileges of [0,1]) {
         const ctx=await fixture(browser,async(route,u)=>{
           if(u.pathname.endsWith('/chats'))return route.fulfill({json:u.search?a:[a]});
