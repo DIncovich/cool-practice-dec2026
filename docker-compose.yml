@@ -27,6 +27,7 @@ services:
       - "3000:3000"
     environment:
       DATABASE_URL: postgres://messenger:password@db:5432/messenger?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
     depends_on:
       - migrate
 
