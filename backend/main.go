@@ -3,15 +3,10 @@ package main
 import (
 	"log"
 
-	"github.com/gofiber/fiber/v3"
+	"cool-practice/backend/internal/config"
+	"cool-practice/backend/internal/router"
 )
 
 func main() {
-	app := fiber.New()
-
-	app.Get("/", func(c fiber.Ctx) error {
-		return c.SendString("Hello, World!")
-	})
-
-	log.Fatal(app.Listen(":3000"))
+	log.Fatal(router.New().Listen(":" + config.Load().Port))
 }
