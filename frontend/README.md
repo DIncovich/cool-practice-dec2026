@@ -47,3 +47,14 @@ backend routes are implemented and mounted.
 - `/#/people` opens the contacts picker. Selecting a person opens the chat by the ID returned by the API.
 
 Chat links and browser Back/Forward work without server rewrite rules because the route is in the URL fragment. Private routes require a session.
+
+## Browser smoke tests
+
+Start Vite with `npm run dev -- --host 127.0.0.1 --port 4174` in `frontend`.
+From the same directory in a second terminal, run `node --test tests/issues-11-25.smoke.cjs`.
+The test uses Playwright to intercept API requests, so it does not require a live backend.
+
+If Playwright is provided outside the project, set `PLAYWRIGHT_MODULE` to the
+absolute path of its package directory. Set `CHROME_PATH` to your Chrome/Chromium
+executable if you are not using Playwright's bundled browser. `BASE_URL` can override
+`http://127.0.0.1:4174` to point the test at a different local frontend.
