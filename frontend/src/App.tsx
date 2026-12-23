@@ -1,22 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+
+import { ApiError, request } from './api'
 
 type User = { id: number; username: string; email?: string; privileges: number }
 type Message = { id: number; chat_id: number; user_id: number; sent_at: string; edited_at: string | null; text: string }
 type Chat = { id: number; title: string | null; created_at: string; type: 'private' | 'group'; owner_id: number; members: User[]; last_message: Message | null }
 type Session = { token: string; expires_in: number; user: User }
-const API = '/api/v1'
+function saveSession(session: Session) {
+  localStorage.setItem('messenger_token', session.token)
+  localStorage.setItem('messenger_user', JSON.stringify(session.user))
+}
 
-async function request<T>(path: string, token?: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${API}${path}`, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...init.headers },
-  })
-  const data = await response.json().catch(() => null)
-  if (response.status === 401 && token) {
-    window.dispatchEvent(new Event('messenger:unauthorized'))
-  }
-  if (!response.ok) throw new Error(data?.error || `Ошибка ${response.status}`)
-  return data as T
+function readSession(): Session | null {
+  const token = localStorage.getItem('messenger_token')
+  const stored = localStorage.getItem('messenger_user')
+  if (!token || !stored) return null
+  try {
+    const user: User = JSON.parse(stored)
+    return typeof user?.id === 'number' ? { token, user, expires_in: 21600 } : null
+  } catch { return null }
+}
+
+function isSilentError(error: unknown) {
+  return (error instanceof ApiError && error.sessionExpired) || (error instanceof Error && error.name === 'AbortError')
 }
 
 function passwordByteLength(value: string) { return new TextEncoder().encode(value).length }
@@ -30,11 +36,7 @@ function Avatar({ name, small = false }: { name: string; small?: boolean }) {
 }
 
 function App() {
-  const [session, setSession] = useState<Session | null>(() => {
-    const token = localStorage.getItem('messenger_token')
-    const user = localStorage.getItem('messenger_user')
-    return token && user ? { token, user: JSON.parse(user), expires_in: 21600 } : null
-  })
+  const [session, setSession] = useState(readSession)
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
   const [authForm, setAuthForm] = useState({ username: '', password: '', email: '' })
   const [authError, setAuthError] = useState('')
@@ -55,41 +57,73 @@ function App() {
   const [newGroup, setNewGroup] = useState(false)
   const [groupTitle, setGroupTitle] = useState('')
   const [selectedUsers, setSelectedUsers] = useState<number[]>([])
-  const [notice, setNotice] = useState('')
+  const [toast, setToast] = useState<{ message: string; error: boolean } | null>(null)
   const [editing, setEditing] = useState<number | null>(null)
   const [editText, setEditText] = useState('')
   const [olderLoading, setOlderLoading] = useState(false)
   const [hasOlder, setHasOlder] = useState(false)
   const preserveScroll = useRef(false)
   const messagesEnd = useRef<HTMLDivElement>(null)
+  const backgroundErrors = useRef(new Map<string, number>())
   const token = session?.token
+  const tokenRef = useRef(token)
+  const passwordUpdate = useRef<{ token: string; unauthorized?: string } | null>(null)
   const me = session?.user
 
-  const logout = useCallback(() => {
-    localStorage.removeItem('messenger_token'); localStorage.removeItem('messenger_user')
-    setSession(null); setActiveChat(null); setChats([]); setMessages([])
+  const setNotice = (message: string) => setToast({ message, error: false })
+  const reportError = useCallback((error: unknown, background = false) => {
+    if (isSilentError(error)) return
+    const message = error instanceof Error ? error.message : 'Не удалось выполнить запрос.'
+    if (background) {
+      const now = Date.now()
+      for (const [text, last] of backgroundErrors.current) {
+        if (now - last >= 30000) backgroundErrors.current.delete(text)
+      }
+      if (backgroundErrors.current.has(message)) return
+      backgroundErrors.current.set(message, now)
+    }
+    setToast({ message, error: true })
   }, [])
 
-  // The backend invalidates old JWTs when a password changes or a user is deleted.
-  // Any protected request returning 401 should end the stale local session.
-  useEffect(() => {
-    const handleUnauthorized = () => logout()
+  const logout = useCallback(() => {
+    tokenRef.current = undefined
+    passwordUpdate.current = null
+    backgroundErrors.current.clear()
+    localStorage.removeItem('messenger_token'); localStorage.removeItem('messenger_user')
+    setSession(null); setActiveChat(null); setChats([]); setMessages([]); setToast(null); setAuthError('')
+  }, [])
+
+  const expireSession = useCallback((expired: string, message: string) => {
+    if (tokenRef.current !== expired) return
+    if (passwordUpdate.current?.token === expired) {
+      passwordUpdate.current.unauthorized = message
+      return
+    }
+    logout()
+    setToast({ message, error: true })
+  }, [logout])
+
+  useLayoutEffect(() => {
+    const handleUnauthorized = (event: Event) => {
+      const { token: expired, message } = (event as CustomEvent<{ token: string; message: string }>).detail
+      expireSession(expired, message)
+    }
     window.addEventListener('messenger:unauthorized', handleUnauthorized)
     return () => window.removeEventListener('messenger:unauthorized', handleUnauthorized)
-  }, [logout])
+  }, [expireSession])
 
   const loadChats = useCallback(async () => {
     if (!token) return
     try {
       const result = await request<Chat[]>('/chats', token)
       setChats(result)
-    } catch (error) { if ((error as Error).message === 'unauthorized') logout() }
-  }, [token, logout])
+    } catch (error) { reportError(error, true) }
+  }, [token, reportError])
 
   const loadUsers = useCallback(async () => {
     if (!token) return
-    try { setUsers(await request<User[]>('/users', token)) } catch { /* keep current list */ }
-  }, [token])
+    try { setUsers(await request<User[]>('/users', token)) } catch (error) { reportError(error) }
+  }, [token, reportError])
 
   const loadMessages = useCallback(async (chat: Chat, reconcile = true) => {
     if (!token) return
@@ -105,8 +139,8 @@ function App() {
         ;[...oldHistory, ...result].forEach(item => byId.set(item.id, item))
         return [...byId.values()].sort((a, b) => a.id - b.id)
       })
-    } catch (error) { if ((error as Error).message === 'unauthorized') logout() }
-  }, [token, logout])
+    } catch (error) { reportError(error, true) }
+  }, [token, reportError])
 
   useEffect(() => {
     if (!token) return
@@ -119,26 +153,26 @@ function App() {
     void loadMessages(activeChat, false)
     const timer = window.setInterval(() => void loadMessages(activeChat), 4000)
     return () => window.clearInterval(timer)
-  }, [activeChat?.id, token, loadMessages])
+  }, [activeChat, token, loadMessages])
   useEffect(() => {
     if (preserveScroll.current) { preserveScroll.current = false; return }
     messagesEnd.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages.length, activeChat?.id])
 
   async function handleAuth(event: FormEvent) {
-    event.preventDefault(); setAuthError(''); setBusy(true)
+    event.preventDefault(); setAuthError(''); setToast(null); setBusy(true)
     if (authMode === 'register' && (passwordByteLength(authForm.password) < 8 || passwordByteLength(authForm.password) > 72)) { setAuthError('Пароль должен занимать от 8 до 72 байт'); setBusy(false); return }
     try {
       const path = authMode === 'login' ? '/auth/login' : '/users'
       const body = authMode === 'login' ? { username: authForm.username, password: authForm.password } : authForm
       if (authMode === 'register') {
         await request<User>(path, undefined, { method: 'POST', body: JSON.stringify(body) })
-        setAuthMode('login'); setAuthError('Аккаунт создан. Теперь войдите.'); setAuthForm(form => ({ ...form, password: '' }))
+        setAuthMode('login'); setNotice('Аккаунт создан. Теперь войдите.'); setAuthForm(form => ({ ...form, password: '' }))
       } else {
         const result = await request<Session>(path, undefined, { method: 'POST', body: JSON.stringify(body) })
-        localStorage.setItem('messenger_token', result.token); localStorage.setItem('messenger_user', JSON.stringify(result.user)); setSession(result)
+        saveSession(result); tokenRef.current = result.token; setSession(result)
       }
-    } catch (error) { setAuthError((error as Error).message) } finally { setBusy(false) }
+    } catch (error) { reportError(error) } finally { setBusy(false) }
   }
 
   async function openPrivate(user: User) {
@@ -153,7 +187,7 @@ function App() {
       await loadChats()
       const full = await request<Chat>(`/chats?id=${created.id}`, token)
       setMessages([]); setHasOlder(false); setActiveChat(full); setShowUsers(false); setSearch('')
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function createGroup(event: FormEvent) {
@@ -162,7 +196,7 @@ function App() {
       const created = await request<{ id: number }>('/chats', token, { method: 'POST', body: JSON.stringify({ type: 'group', title: groupTitle, member_ids: selectedUsers }) })
       const full = await request<Chat>(`/chats?id=${created.id}`, token)
       setMessages([]); setHasOlder(false); setActiveChat(full); setNewGroup(false); setSelectedUsers([]); setGroupTitle(''); await loadChats()
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function sendMessage(event: FormEvent) {
@@ -170,7 +204,7 @@ function App() {
     try {
       const sent = await request<Message>('/messages', token, { method: 'POST', body: JSON.stringify({ chat_id: activeChat.id, text: draft.trim() }) })
       setMessages(current => [...current, sent]); setDraft(''); void loadChats()
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function updateMessage(id: number, text: string) {
@@ -178,13 +212,13 @@ function App() {
     try {
       const updated = await request<Message>(`/messages?id=${id}`, token, { method: 'PATCH', body: JSON.stringify({ text: text.trim() }) })
       setMessages(current => current.map(item => item.id === id ? updated : item)); setEditing(null)
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function deleteMessage(id: number) {
     if (!token || !window.confirm('Удалить сообщение?')) return
     try { await request(`/messages?id=${id}`, token, { method: 'DELETE' }); setMessages(current => current.filter(item => item.id !== id)) }
-    catch (error) { setNotice((error as Error).message) }
+    catch (error) { reportError(error) }
   }
 
   async function loadOlder() {
@@ -195,7 +229,7 @@ function App() {
       if (result.length < 150) setHasOlder(false)
       if (result.length) preserveScroll.current = true
       setMessages(current => [...result, ...current])
-    } catch (error) { setNotice((error as Error).message) } finally { setOlderLoading(false) }
+    } catch (error) { reportError(error) } finally { setOlderLoading(false) }
   }
 
   async function updateProfile(event: FormEvent) {
@@ -207,12 +241,25 @@ function App() {
     if (!Object.keys(body).length) { setShowProfile(false); setNotice('Нет изменений'); return }
     const newPassword = body.password
     if (newPassword && (passwordByteLength(newPassword) < 8 || passwordByteLength(newPassword) > 72)) { setNotice('Пароль должен занимать от 8 до 72 байт'); return }
+    if (passwordUpdate.current) return
+    const rotation: { token: string; unauthorized?: string } | null = newPassword ? { token } : null
+    if (rotation) passwordUpdate.current = rotation
     try {
-      const result = await request<User & { token?: string; password_version?: number }>(`/users?id=${me.id}`, token, { method: 'PATCH', body: JSON.stringify(body) })
+      const signal = rotation ? AbortSignal.timeout(15000) : undefined
+      const result = await request<User & { token?: string; password_version?: number }>(`/users?id=${me.id}`, token, { method: 'PATCH', signal, body: JSON.stringify(body) })
       const { token: renewedToken, ...updatedUser } = result
       const next = { token: renewedToken || token, user: { ...me, ...updatedUser } }
-      localStorage.setItem('messenger_token', next.token); localStorage.setItem('messenger_user', JSON.stringify(next.user)); setSession({ ...next, expires_in: 21600 }); setShowProfile(false); setNotice('Профиль обновлён')
-    } catch (error) { setNotice((error as Error).message) }
+      if (tokenRef.current !== token) return
+      const updatedSession = { ...next, expires_in: 21600 }
+      saveSession(updatedSession); tokenRef.current = next.token; setSession(updatedSession); setShowProfile(false); setNotice('Профиль обновлён')
+    } catch (error) { reportError(error) }
+    finally {
+      if (rotation && passwordUpdate.current === rotation) {
+        passwordUpdate.current = null
+        // The old password can be invalidated before its replacement token reaches the browser.
+        if (rotation.unauthorized) expireSession(rotation.token, rotation.unauthorized)
+      }
+    }
   }
 
   async function renameChat() {
@@ -223,7 +270,7 @@ function App() {
       await request(`/chats?id=${activeChat.id}`, token, { method: 'PATCH', body: JSON.stringify({ title: title.trim().slice(0, 64) }) })
       const full = await request<Chat>(`/chats?id=${activeChat.id}`, token)
       setActiveChat(full); await loadChats(); setNotice('Название группы обновлено')
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function removeMember(user: User) {
@@ -235,14 +282,14 @@ function App() {
       if (user.id === me?.id) { setActiveChat(null); setMessages([]); setNotice('Вы вышли из группы') }
       else { setActiveChat(await request<Chat>(`/chats?id=${activeChat.id}`, token)); setNotice('Участник удалён') }
       await loadChats()
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function deleteChat() {
     if (!token || !activeChat || (activeChat.owner_id !== me?.id && me?.privileges !== 1)) return
     if (!window.confirm('Удалить чат вместе со всеми сообщениями?')) return
     try { await request(`/chats?id=${activeChat.id}`, token, { method: 'DELETE' }); setActiveChat(null); setMessages([]); await loadChats(); setNotice('Чат удалён') }
-    catch (error) { setNotice((error as Error).message) }
+    catch (error) { reportError(error) }
   }
 
   async function adminUpdateUser(event: FormEvent) {
@@ -270,7 +317,7 @@ function App() {
       if (adminCreate) await request('/users', token, { method: 'POST', body: JSON.stringify(body) })
       else if (adminTarget) await request(`/users?id=${adminTarget.id}`, token, { method: 'PATCH', body: JSON.stringify(body) })
       setAdminTarget(null); setAdminCreate(false); await loadUsers(); setNotice(adminCreate ? 'Пользователь создан' : 'Данные пользователя обновлены')
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function adminDeleteUser(user: User) {
@@ -280,13 +327,13 @@ function App() {
       await loadUsers(); await loadChats()
       if (activeChat?.members.some(member => member.id === user.id)) { setActiveChat(null); setMessages([]) }
       setNotice('Пользователь удалён')
-    } catch (error) { setNotice((error as Error).message) }
+    } catch (error) { reportError(error) }
   }
 
   async function deleteAccount() {
     if (!token || !me || !window.confirm('Удалить аккаунт без возможности восстановления?')) return
     try { await request(`/users?id=${me.id}`, token, { method: 'DELETE' }); logout() }
-    catch (error) { setNotice((error as Error).message) }
+    catch (error) { reportError(error) }
   }
 
   const filteredChats = useMemo(() => chats.filter(chat => {
@@ -296,7 +343,12 @@ function App() {
   const filteredUsers = users.filter(user => user.id !== me?.id && user.username.toLowerCase().includes(search.toLowerCase()))
   const chatName = (chat: Chat) => chat.type === 'private' ? chat.members.find(member => member.id !== me?.id)?.username || 'Личный чат' : chat.title || 'Группа'
 
-  if (!session) return <main className="auth-page"><div className="auth-glow glow-one"/><div className="auth-glow glow-two"/><section className="auth-card"><div className="brand brand-auth brand-auth-word">MESSENGER</div><p className="eyebrow">ВАШЕ ПРОСТРАНСТВО ДЛЯ ОБЩЕНИЯ</p><h1>{authMode === 'login' ? 'С возвращением' : 'Создать аккаунт'}</h1><p className="auth-subtitle">{authMode === 'login' ? 'Продолжайте разговор там, где остановились.' : 'Присоединяйтесь к своим людям.'}</p><form onSubmit={handleAuth} className="auth-form"><label>Имя пользователя<input required minLength={3} maxLength={32} autoComplete="username" value={authForm.username} onChange={e => setAuthForm({ ...authForm, username: e.target.value })} placeholder="например, alex"/></label>{authMode === 'register' && <label>Email<input required type="email" maxLength={254} value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} placeholder="you@example.com"/></label>}<label>Пароль<input required type="password" maxLength={72} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })} placeholder="8–72 байта"/></label>{authError && <p className="form-error">{authError}</p>}<button className="primary-button" disabled={busy}>{busy ? 'Подождите…' : authMode === 'login' ? 'Войти' : 'Создать аккаунт'} <span>↗</span></button></form><p className="auth-switch">{authMode === 'login' ? 'Впервые здесь?' : 'Уже есть аккаунт?'} <button onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthError('') }}>{authMode === 'login' ? 'Создать аккаунт' : 'Войти'}</button></p></section><div className="auth-caption">MESSENGER</div></main>
+  const toastView = toast && <div className="toast">
+    <span role={toast.error ? 'alert' : 'status'}>{toast.message}</span>
+    <button type="button" aria-label="Закрыть уведомление" onClick={() => setToast(null)}>×</button>
+  </div>
+
+  if (!session) return <main className="auth-page"><div className="auth-glow glow-one"/><div className="auth-glow glow-two"/><section className="auth-card"><div className="brand brand-auth brand-auth-word">MESSENGER</div><p className="eyebrow">ВАШЕ ПРОСТРАНСТВО ДЛЯ ОБЩЕНИЯ</p><h1>{authMode === 'login' ? 'С возвращением' : 'Создать аккаунт'}</h1><p className="auth-subtitle">{authMode === 'login' ? 'Продолжайте разговор там, где остановились.' : 'Присоединяйтесь к своим людям.'}</p><form onSubmit={handleAuth} className="auth-form"><label>Имя пользователя<input required minLength={3} maxLength={32} autoComplete="username" value={authForm.username} onChange={e => setAuthForm({ ...authForm, username: e.target.value })} placeholder="например, alex"/></label>{authMode === 'register' && <label>Email<input required type="email" maxLength={254} value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} placeholder="you@example.com"/></label>}<label>Пароль<input required type="password" maxLength={72} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })} placeholder="8–72 байта"/></label>{authError && <p className="form-error">{authError}</p>}<button className="primary-button" disabled={busy}>{busy ? 'Подождите…' : authMode === 'login' ? 'Войти' : 'Создать аккаунт'} <span>↗</span></button></form><p className="auth-switch">{authMode === 'login' ? 'Впервые здесь?' : 'Уже есть аккаунт?'} <button onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthError(''); setToast(null) }}>{authMode === 'login' ? 'Создать аккаунт' : 'Войти'}</button></p></section><div className="auth-caption">MESSENGER</div>{toastView}</main>
 
   return <main className="app-shell">
     <aside className="rail">
@@ -327,7 +379,7 @@ function App() {
             try {
               const full = await request<Chat>(`/chats?id=${chat.id}`, token)
               setMessages([]); setHasOlder(false); setActiveChat(full); setShowUsers(false)
-            } catch (error) { setNotice((error as Error).message) }
+            } catch (error) { reportError(error) }
           }}>
             <span className="avatar-wrap"><Avatar name={name}/></span>
             <span className="chat-copy"><b>{name}</b><small>{chat.last_message?.text || (chat.type === 'group' ? `${chat.members.length} участников` : 'Начните общение')}</small></span>
@@ -345,7 +397,7 @@ function App() {
     {showProfile && me && <div className="modal-backdrop" onClick={() => setShowProfile(false)}><section className="modal" onClick={e => e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">АККАУНТ</span><h2>Ваш профиль</h2></div><button className="icon-button" onClick={() => setShowProfile(false)}>×</button></div><div className="profile-summary"><Avatar name={me.username}/><div><b>{me.username}</b><small>{me.privileges === 1 ? 'Администратор' : 'Участник Messenger'}</small></div></div><form className="profile-form" onSubmit={updateProfile}><label>Имя пользователя<input name="username" minLength={3} maxLength={32} defaultValue={me.username}/></label><label>Email<input name="email" type="email" maxLength={254} defaultValue={me.email || ''}/></label><label>Новый пароль<input name="password" type="password" maxLength={72} placeholder="Оставьте пустым, чтобы не менять"/></label><button className="primary-button">Сохранить изменения <span>↗</span></button></form><button className="logout-button" onClick={logout}>Выйти из аккаунта ↗</button><button className="text-action danger" onClick={() => void deleteAccount()}>Удалить мой аккаунт</button>{me.privileges === 1 && <button className="secondary-button" onClick={() => { setShowProfile(false); setShowAdmin(true) }}>Управление пользователями ↗</button>}</section></div>}
     {showAdmin && me?.privileges === 1 && <div className="modal-backdrop" onClick={() => setShowAdmin(false)}><section className="modal admin-modal" onClick={e => e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">АДМИНИСТРИРОВАНИЕ</span><h2>Пользователи</h2></div><button className="icon-button" onClick={() => setShowAdmin(false)}>×</button></div><button className="secondary-button" onClick={() => setAdminCreate(true)}>＋ Создать пользователя</button><div className="user-results">{users.map(user => <div className="user-result admin-user" key={user.id}><Avatar name={user.username}/><span><b>{user.username}</b><small>{user.email || 'Email скрыт'} · {user.privileges === 1 ? 'Администратор' : 'Пользователь'}</small></span><button className="member-remove" title="Редактировать" onClick={() => { setAdminCreate(false); setAdminTarget(user) }}>✎</button>{user.id !== me.id && <button className="member-remove" title="Удалить" onClick={() => void adminDeleteUser(user)}>×</button>}</div>)}</div></section></div>}
     {(adminTarget || adminCreate) && <div className="modal-backdrop" onClick={() => { setAdminTarget(null); setAdminCreate(false) }}><section className="modal" onClick={e => e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">АДМИНИСТРАТОР</span><h2>{adminCreate ? 'Создать пользователя' : 'Изменить пользователя'}</h2></div><button className="icon-button" onClick={() => { setAdminTarget(null); setAdminCreate(false) }}>×</button></div><form className="profile-form" onSubmit={adminUpdateUser}><label>Имя пользователя<input name="username" required minLength={3} maxLength={32} defaultValue={adminTarget?.username || ''}/></label><label>Email<input name="email" required type="email" maxLength={254} defaultValue={adminTarget?.email || ''}/></label><label>{adminCreate ? 'Пароль' : 'Сбросить пароль'}<input name="password" type="password" required={adminCreate} maxLength={72} placeholder="Пароль (8–72 байта)"/></label><label>Права<select name="privileges" defaultValue={adminTarget?.privileges ?? 0}><option value="0">Пользователь</option><option value="1">Администратор</option></select></label><button className="primary-button">Сохранить изменения ↗</button></form></section></div>}
-    {notice && <div className="toast" onClick={() => setNotice('')}>{notice}<button>×</button></div>}
+    {toastView}
   </main>
 }
 

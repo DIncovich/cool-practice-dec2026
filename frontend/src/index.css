@@ -247,3 +247,5 @@
   .message-area { padding: 18px 13px; }
   .composer { width: calc(100% - 20px); margin: 0 10px 12px; }
 }
+
+.toast { width: max-content; max-width: calc(100% - 24px); display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; cursor: default; }
