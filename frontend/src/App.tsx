@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ApiError, request } from './api'
 import { useRoute, type Route } from './route'
+import { useChatMessages, type Message } from './useChatMessages'
 
 type User = { id: number; username: string; email?: string; privileges: number }
-type Message = { id: number; chat_id: number; user_id: number; sent_at: string; edited_at: string | null; text: string }
 type Chat = { id: number; title: string | null; created_at: string; type: 'private' | 'group'; owner_id: number; members: User[]; last_message?: Message | null }
 type Session = { token: string; expires_in: number; user: User }
 type ListState = 'idle' | 'loading' | 'ready' | 'error'
@@ -53,7 +53,6 @@ function App() {
   const [chatDetails, setChatDetails] = useState<{ token: string; chat: Chat } | null>(null)
   const [chatError, setChatError] = useState<{ id: number; token: string } | null>(null)
   const [detailsVersion, refreshDetails] = useState(0)
-  const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
   const [search, setSearch] = useState('')
   const [peopleSearch, setPeopleSearch] = useState('')
@@ -71,8 +70,6 @@ function App() {
   const [toast, setToast] = useState<{ message: string; error: boolean } | null>(null)
   const [editing, setEditing] = useState<number | null>(null)
   const [editText, setEditText] = useState('')
-  const [olderLoading, setOlderLoading] = useState(false)
-  const [hasOlder, setHasOlder] = useState(false)
   const preserveScroll = useRef(false)
   const messagesEnd = useRef<HTMLDivElement>(null)
   const afterLogin = useRef<Route | null>(null)
@@ -162,7 +159,7 @@ function App() {
 
   useLayoutEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- A draft/editor belongs to the previous chat visit.
-    setMessages([]); setHasOlder(false); setDraft(''); setEditing(null); setMobileDetails(false)
+    setDraft(''); setEditing(null); setMobileDetails(false)
     preserveScroll.current = false
   }, [chatId, token])
 
@@ -223,30 +220,10 @@ function App() {
     return () => controller.abort()
   }, [token, chatId, detailsVersion, reportError])
 
-  const loadMessages = useCallback(async (chat: Chat, reconcile = true) => {
-    if (!token) return
-    try {
-      const result = await request<Message[]>(`/messages?chat_id=${chat.id}&limit=150`, token)
-      if (!reconcile) setHasOlder(result.length === 150)
-      setMessages(current => {
-        if (!reconcile) return result
-        if (result.length === 0) return []
-        const minId = Math.min(...result.map(item => item.id))
-        const oldHistory = current.filter(item => item.id < minId)
-        const byId = new Map<number, Message>()
-        ;[...oldHistory, ...result].forEach(item => byId.set(item.id, item))
-        return [...byId.values()].sort((a, b) => a.id - b.id)
-      })
-    } catch (error) { reportError(error, true) }
-  }, [token, reportError])
-
-  useEffect(() => {
-    if (!activeChat || !token) return
-    // oxlint-disable-next-line react/set-state-in-effect -- Load messages when the active chat changes.
-    void loadMessages(activeChat, false)
-    const timer = window.setInterval(() => void loadMessages(activeChat), 4000)
-    return () => window.clearInterval(timer)
-  }, [activeChat, token, loadMessages])
+  const onPrepend = useCallback(() => { preserveScroll.current = true }, [])
+  const { messages, loading, loadFailed, reload, hasOlder, olderLoading, loadOlder, sendMessage: postMessage, updateMessage, deleteMessage, pendingIds } = useChatMessages({
+    chatId: activeChat?.id, token, userId: me?.id, isAdmin, onError: reportError, onPrepend,
+  })
   useEffect(() => {
     if (preserveScroll.current) { preserveScroll.current = false; return }
     messagesEnd.current?.scrollIntoView({ behavior: 'smooth' })
@@ -321,37 +298,19 @@ function App() {
   }
 
   async function sendMessage(event: FormEvent) {
-    event.preventDefault(); if (!token || !activeChat || !draft.trim()) return
-    try {
-      const sent = await request<Message>('/messages', token, { method: 'POST', body: JSON.stringify({ chat_id: activeChat.id, text: draft.trim() }) })
-      setMessages(current => [...current, sent]); setDraft(''); void loadChats()
-    } catch (error) { reportError(error) }
+    event.preventDefault()
+    if (!draft.trim()) return
+    if (await postMessage(draft)) { setDraft(current => current === draft ? '' : current); void loadChats() }
   }
 
-  async function updateMessage(id: number, text: string) {
-    if (!token || !text.trim()) return
-    try {
-      const updated = await request<Message>(`/messages?id=${id}`, token, { method: 'PATCH', body: JSON.stringify({ text: text.trim() }) })
-      setMessages(current => current.map(item => item.id === id ? updated : item)); setEditing(null)
-    } catch (error) { reportError(error) }
+  async function saveMessage(id: number) {
+    if (await updateMessage(id, editText)) setEditing(current => current === id ? null : current)
   }
 
-  async function deleteMessage(id: number) {
-    if (!token || !window.confirm('Удалить сообщение?')) return
-    try { await request(`/messages?id=${id}`, token, { method: 'DELETE' }); setMessages(current => current.filter(item => item.id !== id)) }
-    catch (error) { reportError(error) }
+  async function confirmDeleteMessage(id: number) {
+    if (window.confirm('Удалить сообщение?')) await deleteMessage(id)
   }
 
-  async function loadOlder() {
-    if (!token || !activeChat || !messages.length || olderLoading) return
-    setOlderLoading(true)
-    try {
-      const result = await request<Message[]>(`/messages?chat_id=${activeChat.id}&limit=150&before=${messages[0].id}`, token)
-      if (result.length < 150) setHasOlder(false)
-      if (result.length) preserveScroll.current = true
-      setMessages(current => [...result, ...current])
-    } catch (error) { reportError(error) } finally { setOlderLoading(false) }
-  }
 
   async function updateProfile(event: FormEvent) {
     event.preventDefault(); if (!token || !me) return
@@ -538,24 +497,28 @@ function App() {
           {messages.map(message => {
             const mine = message.user_id === me?.id
             const canManage = mine || isAdmin
+            const pending = pendingIds.has(message.id)
             const author = activeChat.members.find(member => member.id === message.user_id)?.username || 'Пользователь'
             return <div key={message.id} className={`message-row ${mine ? 'mine' : ''}`}>
               {!mine && <Avatar name={author} small/>}
               <div className="message-content">
                 {!mine && <span className="message-author">{author}</span>}
                 {editing === message.id ? <div className="edit-box">
-                  <textarea aria-label="Текст сообщения" value={editText} maxLength={4000} onChange={e => setEditText(e.target.value)}/>
-                  <div><button onClick={() => setEditing(null)}>Отмена</button><button disabled={!editText.trim()} onClick={() => void updateMessage(message.id, editText)}>Сохранить</button></div>
+                  <textarea aria-label="Текст сообщения" value={editText} maxLength={4000} disabled={pending} onChange={e => setEditText(e.target.value)}/>
+                  <div><button disabled={pending} onClick={() => setEditing(null)}>Отмена</button><button disabled={pending || !editText.trim()} onClick={() => void saveMessage(message.id)}>Сохранить</button></div>
                 </div> : <div className="bubble"><p>{message.text}</p><span className="message-time">{time(message.sent_at)} {message.edited_at && <i>изменено</i>}</span></div>}
+                {pending && <small className="message-pending" role="status">Ждём подтверждения…</small>}
                 {canManage && editing !== message.id && <div className="message-tools">
-                  <button onClick={() => { setEditing(message.id); setEditText(message.text) }}>Изменить</button>
-                  <button onClick={() => void deleteMessage(message.id)}>Удалить</button>
+                  <button disabled={pending} onClick={() => { setEditing(message.id); setEditText(message.text) }}>Изменить</button>
+                  <button disabled={pending} onClick={() => void confirmDeleteMessage(message.id)}>Удалить</button>
                 </div>}
               </div>
             </div>
           })}
           <div ref={messagesEnd}/>
-          {messages.length === 0 && <div className="empty-conversation"><div className="empty-icon">✦</div><h3>Здесь начинается история</h3><p>Отправьте первое сообщение, чтобы начать разговор.</p></div>}
+          {loading && <p className="empty-list" role="status">Загружаем сообщения…</p>}
+          {loadFailed && <div className="empty-list">Не удалось загрузить сообщения.<br/><button className="secondary-button" onClick={() => void reload()}>Повторить</button></div>}
+          {!loading && !loadFailed && messages.length === 0 && <div className="empty-conversation"><div className="empty-icon">✦</div><h3>Здесь начинается история</h3><p>Отправьте первое сообщение, чтобы начать разговор.</p></div>}
         </div>
         <form className="composer" onSubmit={sendMessage}><input value={draft} maxLength={4000} onChange={e => setDraft(e.target.value)} placeholder={`Написать ${chatName(activeChat)}…`}/><span className="composer-hint">Enter ↵</span><button className="send-button" disabled={!draft.trim()} title="Отправить">➤</button></form>
       </> : chatId !== undefined ? <div className="welcome-state">
