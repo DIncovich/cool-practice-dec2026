@@ -101,14 +101,17 @@ func (service *ChatService) UpdateTitle(ctx context.Context, actor models.AuthUs
 	return service.chats.UpdateTitle(ctx, chatID, title)
 }
 
-// Delete удаляет чат вместе с участниками и сообщениями.
+// Delete удаляет чат вместе с участниками и сообщениями: владелец — свой,
+// админ — любой, в том числе тот, где сам не состоит.
 func (service *ChatService) Delete(ctx context.Context, actor models.AuthUser, chatID int64) error {
-	chat, err := service.RequireMember(ctx, chatID, actor.ID)
-	if err != nil {
-		return err
-	}
-	if !canManageChat(chat, actor) {
-		return exceptions.ErrForbidden
+	if actor.Privileges != 1 {
+		chat, err := service.RequireMember(ctx, chatID, actor.ID)
+		if err != nil {
+			return err
+		}
+		if chat.OwnerID != actor.ID {
+			return exceptions.ErrForbidden
+		}
 	}
 
 	return service.chats.Delete(ctx, chatID)
@@ -147,8 +150,8 @@ func (service *ChatService) RemoveMember(ctx context.Context, actor models.AuthU
 	return service.chats.RemoveMember(ctx, chatID, userID)
 }
 
-// canManageChat — менять название, удалять чат и убирать чужих могут только
-// владелец или админ.
+// canManageChat — менять название и убирать чужих могут только владелец
+// или админ.
 func canManageChat(chat models.Chat, actor models.AuthUser) bool {
 	return chat.OwnerID == actor.ID || actor.Privileges == 1
 }

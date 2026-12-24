@@ -192,20 +192,30 @@ func TestChatUpdateAndDelete(t *testing.T) {
 	execSQL(t, client.db, `INSERT INTO chat_members (chat_id, user_id) VALUES ($1, $2)`, group.ID, admin.ID)
 	client.request(t, "PATCH", chatURL(group.ID), admin.Token, map[string]any{"title": "от админа"}, 200)
 
-	// delete /chats?id=x — удаляет только владелец или админ.
+	// delete /chats?id=x — владелец удаляет свой чат, админ — любой.
 	insertMessage(t, client, group.ID, member.ID, "привет")
 	client.expectError(t, "DELETE", "/chats", owner.Token, nil, 400, "missing required parameter: id")
 	client.expectError(t, "DELETE", chatURL(group.ID), member.Token, nil, 403, "forbidden")
 	client.expectError(t, "DELETE", chatURL(9223372036854775807), owner.Token, nil, 404, "chat not found")
-	deleted := readJSON[map[string]any](t, client.request(t, "DELETE", chatURL(group.ID), owner.Token, nil, 200))
-	if deleted["status"] != "deleted" || len(deleted) != 1 {
-		t.Fatalf("delete response = %v, want status deleted", deleted)
+	client.expectError(t, "DELETE", chatURL(9223372036854775807), admin.Token, nil, 404, "chat not found")
+	// Чужой чат (админ в нём не состоит) админ может удалить.
+	foreign := createChat(t, client, member.Token, map[string]any{"title": "без админа", "type": "group", "member_ids": []int64{owner.ID}})
+	countSQL(t, client.db, `SELECT count(*) FROM chat_members WHERE chat_id = $1 AND user_id = $2`, 0, foreign.ID, admin.ID)
+	insertMessage(t, client, foreign.ID, owner.ID, "привет")
+	for _, tc := range []struct {
+		token string
+		chat  chatRecord
+	}{{admin.Token, foreign}, {owner.Token, group}} {
+		deleted := readJSON[map[string]any](t, client.request(t, "DELETE", chatURL(tc.chat.ID), tc.token, nil, 200))
+		if deleted["status"] != "deleted" || len(deleted) != 1 {
+			t.Fatalf("delete response = %v, want status deleted", deleted)
+		}
+		// Каскад: участники и сообщения удаляются вместе с чатом.
+		countSQL(t, client.db, `SELECT count(*) FROM chats WHERE id = $1`, 0, tc.chat.ID)
+		countSQL(t, client.db, `SELECT count(*) FROM chat_members WHERE chat_id = $1`, 0, tc.chat.ID)
+		countSQL(t, client.db, `SELECT count(*) FROM messages WHERE chat_id = $1`, 0, tc.chat.ID)
+		client.expectError(t, "GET", chatURL(tc.chat.ID), tc.token, nil, 404, "chat not found")
 	}
-	// Каскад: участники и сообщения удаляются вместе с чатом.
-	countSQL(t, client.db, `SELECT count(*) FROM chats WHERE id = $1`, 0, group.ID)
-	countSQL(t, client.db, `SELECT count(*) FROM chat_members WHERE chat_id = $1`, 0, group.ID)
-	countSQL(t, client.db, `SELECT count(*) FROM messages WHERE chat_id = $1`, 0, group.ID)
-	client.expectError(t, "GET", chatURL(group.ID), owner.Token, nil, 404, "chat not found")
 }
 
 func TestChatMembers(t *testing.T) {
